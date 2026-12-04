@@ -369,7 +369,7 @@ static int echttp_tls_receive (int client, echttp_tls_receiver *receiver) {
 
     if (registered->pending == ECHTTP_TLS_CONNECT) return 0;
 
-    char *cursor = registered->in.data + registered->in.start;
+    char *cursor = registered->in.data + registered->in.end;
     int   available = sizeof(registered->in.data) - registered->in.end - 1;
 
     if (available <= 0) {
@@ -391,6 +391,8 @@ static int echttp_tls_receive (int client, echttp_tls_receiver *receiver) {
             if (receiver) {
                 cursor = registered->in.data + registered->in.start;
                 available = registered->in.end - registered->in.start;
+                if (echttp_tls_debug)
+                    printf ("Client %d call TLS receiver: %d byte, %s\n", client, available, cursor);
                 ret = receiver (client, cursor, available);
                 echttp_tls_consume (&(registered->in), ret);
             }
@@ -491,7 +493,7 @@ if (!registered) printf ("Ready on invalid client %d\n", client);
             return (mode & 1);
         case ECHTTP_TLS_IDLE:
             if (echttp_tls_debug)
-                printf ("Client %d: flush\n", client);
+                printf ("Client %d: idle, mode %d\n", client, mode);
             switch (mode) {
                 case 1:
                     return echttp_tls_receive (client, receiver);
