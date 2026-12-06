@@ -230,11 +230,6 @@
 #include "echttp_catalog.h"
 #include "echttp_encoding.h"
 
-// FIXME: Some servers apparently do not send the zero-length chunk?
-// Assume end of data synchronized with end of chunk
-// means that the data is complete..
-// #define ECHTTP_ACCEPT_UNTERMINATED_CHUNK_DATA 1
-
 static const char *echttp_service = "http";
 static int         echttp_debug = 0;
 
@@ -766,29 +761,56 @@ static int echttp_client_reuse (const char *destination, int mode) {
    return -1;
 }
 
+static char *echttp_chunk_skipline (char *data, const char *end) {
+
+    // The EOL sequence is \r\n, but there might be chunk extensions
+    // beforehand: skip everything until after the \n.
+
+    while ((data < end) && (*data != '\n')) data += 1;
+    return data + 1; // Skip \n
+}
+
+static int echttp_chunk_ready (const char *data, const char *end) {
+
+    // This determines that at least one chunk is ready for extraction.
+    // This assumes that data points to a new chunk (the first chunk or
+    // a subsequent one)..
+
+    while ((data < end) && (*data) && (*data <= ' ')) data += 1;
+    if (data >= end) return 0; // Wait for more.
+
+    char *endlength; // strtol() does not want const.
+    int size = strtol (data, &endlength, 16);
+    if (endlength >= end) return 0; // Wait for more.
+
+    // Was this chunk's data entirely received (including its \r\n trailer)?
+    if (echttp_chunk_skipline (endlength, end) + size + 2 > end) return 0;
+
+    return 1; // This chunk is ready for extraction
+}
+
 static int echttp_chunk_complete (const char *data, const char *end) {
 
-    // This determines that the data is complete when the zero-length chunk
+    // This determines that all data was received when the zero-length chunk
     // has been found.
 
     const char *decode = data;
     for (;;) {
+        // Eliminate any trailing EOL that may remain.
         while ((decode < end) &&
                (*decode) && (*decode <= ' ')) decode += 1;
         if (decode >= end) return 0; // Wait for more.
-        char *endlength;
-        int size = strtol (decode, &endlength, 16);
-        if (size == 0) return 1; // Data is complete.
-        decode = endlength;
 
-        // Jump to the next chunk
-        while (*decode != '\n') decode += 1;
-        decode += 1 + size; // Skip LF and the data.
+        // Get the size of the chunk.
+        char *endlength; // strtol() does not want const.
+        int size = strtol (decode, &endlength, 16);
+        if (endlength >= end) return 0; // Incomplete size, wait for more.
+
+        // Jump over this chunk (including its \r\n trailer).
+        decode = echttp_chunk_skipline (endlength, end) + size + 2;
         if (decode > end) return 0; // Wait for more.
 
-#ifdef ECHTTP_ACCEPT_UNTERMINATED_CHUNK_DATA
-        if (decode == enddata - 2) return 1;
-#endif
+        if (size == 0) return 1; // Data is complete.
     }
     return 1; // Make GCC happy, avoid death spiral if it gets here.
 }
@@ -796,39 +818,39 @@ static int echttp_chunk_complete (const char *data, const char *end) {
 static int echttp_chunk_extract (echttp_request *context,
                                  char *data, const char *end) {
 
-    // This extracts the data in place, updates the HTTP data content length
-    // and return how much received raw data was consumed.
-    // This should be called only if the data received is complete.
+    // This extracts the data in place, updates the HTTP data content
+    // length and return how much received raw data was consumed.
+    // This should be called only if at least one whole chunk was received.
 
     int extracted = 0;
     char *cursor = data;
     char *decode = data;
     for (;;) {
-        while ((decode < end) &&
-               (*decode) && (*decode <= ' ')) decode += 1;
-        if (decode >= end) {
-            echttp_raw_close_client(context->client,
-                                    "incomplete chunked data");
-            return 0; // Nothing more to do with this connection.
+        while ((decode < end) && (*decode) && (*decode <= ' ')) decode += 1;
+        if (decode >= end) break; // Done with the received data
+
+        char *endlength;
+        int size = strtol (decode, &endlength, 16);
+        if (endlength >= end) break; // Incomplete size, wait for more.
+
+        endlength = echttp_chunk_skipline (endlength, end);
+        if (endlength + size + 2 > end) break; // Stop on incomplete chunk.
+
+        decode = endlength; // The size line can now be consumed.
+        if (size == 0) {
+            decode += 2; // Consume the final \r\n trailer.
+            break; // Termination chunk.
         }
-        int size = strtol (decode, &decode, 16);
-        while (*decode != '\n') decode += 1;
-        decode += 1; // Skip LF or CR.
-        if (size == 0) break; // Last chunk.
 
         // Eliminate the chunking by moving the data.
         memmove (cursor, decode, size);
-        decode += size; // Skip the data.
+        decode += size + 2; // Skip the extracted data and its trailer.
         cursor += size;
         extracted += size;
-
-#ifdef ECHTTP_ACCEPT_UNTERMINATED_CHUNK_DATA
-        if (decode == enddata - 2) break;
-#endif
     }
 
-    // We received it all: accept that easy case for now.
-    *cursor = 0;
+    // We received data (even if not payload data).
+    if (extracted) *cursor = 0;
     context->contentlength = extracted;
     return (int) (decode - data); // What was consumed.
 }
@@ -872,35 +894,62 @@ static int echttp_client_received (int client, char *data, int length) {
        printf ("Received HTTP %s (%d bytes)\n",
                echttp_context[client]->response?"response":"request", length);
    data[length] = 0;
-   int responselength = 0; // Length of response content received, if any
+   int contentreceived = 0; // Length of actual content received, if any
+   int decoded = 0;         // Length of chunk blocks to skip, if any
 
    // Processing chunked content.
    // For now, the code waits for the complete data before it starts merging
-   // the chunks together. Otherwise a secondary buffer  would be required
-   // (because of TLS).
-   // TBD: support decoding one chunk at a time in asynchronous mode.
+   // the chunks together unless the request is in asynchronous mode.
+   // Otherwise a secondary buffer would be required.
    //
    if (context->state == ECHTTP_STATE_CHUNKED) {
-       if (!echttp_chunk_complete (data, data+length)) return consumed;
-       consumed += echttp_chunk_extract (context, data, data+length);
-       responselength = context->contentlength;
+       int full = echttp_chunk_complete (data, data+length);
        if (context->transfer.state == ECHTTP_TRANSFER_IN) { // Asynchronous.
-           context->transfer.size = context->contentlength; // TBD: one chunk at a time
+           if ((!full) &&
+               (!echttp_chunk_ready (data, data+length))) return consumed;
+       } else {
+           if (!full) return consumed;
        }
+       decoded = echttp_chunk_extract (context, data, data+length);
+       contentreceived = context->contentlength;
+       consumed += (decoded - contentreceived); // Content is consumed later
+
+       if (full && (contentreceived <= 0)) { // All chunked data consumed already
+           if (context->transfer.state == ECHTTP_TRANSFER_IN) // Asynchronous.
+               echttp_transfer_cancel(context); // Done with that transfer.
+           context->state = ECHTTP_STATE_IDLE;
+           if (context->response) {
+               // This is a client connection,
+               // there is nothing more to do once the request is complete.
+               echttp_respond (client, 0, 0);
+               return length; // Get buffers clean before the next request.
+           }
+           // Server connections are kept open: the client may submit
+           // a subsequent request. It might have arrived already.
+           echttp_execute (context->route, client,
+                           context->method, context->uri, 0, 0);
+
+           data += decoded; // Keep going for the next request.
+       } else {
+           if (context->transfer.state == ECHTTP_TRANSFER_IN) { // Asynchronous
+               context->transfer.size = contentreceived;
+               if (!full) context->transfer.size += 1; // Keep going for more
+           }
+       }
+   }
+
+   if (context->state == ECHTTP_STATE_RAW_CONTENT) {
+       contentreceived = length;
    }
 
    // If there was content left to receive, accumulate it in the echttp_raw
    // buffer (synchronous mode), or write it to the file provided (asynchronous
    // mode).
-   // When we received it all, execute the HTTP request. Otherwise wait for more.
+   // When received it all, execute the HTTP request. Otherwise wait for more.
    //
-   if (context->state == ECHTTP_STATE_RAW_CONTENT) {
-       responselength = length;
-   }
-
-   if (responselength > 0) {
+   if (contentreceived > 0) {
        if (context->transfer.state == ECHTTP_TRANSFER_IN) { // Asynchronous.
-           int size = responselength;
+           int size = contentreceived;
            if (context->transfer.size < size) size = context->transfer.size;
            size = write (context->transfer.fd, data, size);
            if (size <= 0) {
@@ -909,6 +958,7 @@ static int echttp_client_received (int client, char *data, int length) {
                return length; // Discard all received data.
            }
            context->transfer.size -= size;
+           consumed += size;
            if (context->transfer.size <= 0) {
                echttp_transfer_cancel(context); // Done with that transfer.
                context->state = ECHTTP_STATE_IDLE;
@@ -916,34 +966,41 @@ static int echttp_client_received (int client, char *data, int length) {
                    // This is a client connection,
                    // there is nothing more to do once the request is complete
                    echttp_respond (client, 0, 0);
-                   return length; // Consume all received data.
+                   return length; // Get buffers clean before the next request.
                }
                // Server connections are kept open: the client may submit
                // a subsequent request.
                echttp_execute (context->route, client,
                                context->method, context->uri, 0, 0);
+
+               if (consumed >= length) return length; // All done.
+
+               data += (decoded > 0)?decoded:size;
+               goto next_request; // I have no shame. Forward goto only.
            }
-           return size;
+           return consumed;
        }
 
        // Synchronous.
-       if (context->contentlength > responselength) return 0; // Wait for more.
+       if (context->contentlength > contentreceived) return 0; // Wait for more.
 
        context->state = ECHTTP_STATE_IDLE; // Received all expected content
        if (context->response) {
            // This is a client connection,
            // there is nothing more to do once the request is complete.
            echttp_respond (client, data, context->contentlength);
-           return length;
+           return length; // Get buffers clean before the next request.
        }
        // Server connections are kept open: the client may submit
        // a subsequent request. It might have arrived already.
        echttp_execute (context->route, client,
                        context->method, context->uri,
                        data, context->contentlength);
-       consumed = context->contentlength;
-       data += context->contentlength;
+       consumed += context->contentlength;
+       data += (decoded > 0)?decoded:context->contentlength;
    }
+
+next_request:
 
    // We are waiting for a new HTTP PDU.
    // The HTTP standard allows sending requests back to back, however
